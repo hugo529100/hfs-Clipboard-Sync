@@ -1,7 +1,7 @@
 'use strict'
 
-exports.version = 2.5
-exports.description = "Cross-device clipboard sync for HFS 3. Share cut and copy clipboards between browsers and devices logged into the same account. Server-side paste claiming prevents duplicate moves; pages on affected addresses update lists in place. Guests are rejected. Copy clipboards are synced only while copy-files is running, and large cross-disk pastes are handed to SafeMove (or the older FastMove) for a resumable, throttled, hash-verified queue."
+exports.version = 2.6
+exports.description = "Cross-device cut/copy clipboard sync for HFS 3. Accounts are isolated and guests rejected. Server-side paste claiming prevents duplicates, and affected pages update lists in place. Copy sync needs copy-files; large cross-disk pastes use SafeMove/FastMove when available."
 exports.apiRequired = 12.0
 exports.repo = "hugo529100/hfs-Clipboard-Sync"
 exports.frontend_js = "main.js"
@@ -10,6 +10,7 @@ exports.config = {
     onlyFor: {
         type: 'username',
         multiple: true,
+        defaultValue: [],
         frontend: true,
         label: "Only for accounts",
         helperText: "Leave empty to allow every logged-in account. Guests are never synced.",
