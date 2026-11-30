@@ -113,6 +113,103 @@
         return prefix + '/~/api/'
     }
 
+    const WORKER_URL = (() => {
+        try {
+            const cs = document.currentScript
+            if (cs && cs.src)
+                return new URL('sse-worker.js', cs.src).href
+        }
+        catch {}
+        let prefix = ''
+        try {
+            const fn = HFS.misc?.getPrefixUrl
+            if (typeof fn === 'function') prefix = fn()
+        }
+        catch {}
+        if (typeof prefix !== 'string')
+            prefix = typeof HFS.prefixUrl === 'string' ? HFS.prefixUrl : ''
+        return prefix + '/~/plugins/Clipboard-Sync/sse-worker.js'
+    })()
+
+    // A SharedWorker keeps exactly one EventSource alive for every tab of this
+    // browser. Previously every tab opened its own SSE stream, so 4-5 tabs
+    // exhausted the browser's 6 connections per host and refresh hung.
+    function createSseHub(url, handlers) {
+        if (!window.SharedWorker) return null
+        let port = null
+        try {
+            const worker = new SharedWorker(WORKER_URL, { name: 'hfs-clipsync-sse' })
+            port = worker.port
+            port.onmessage = event => {
+                const message = event.data || {}
+                if (message.type === 'msg') {
+                    try { handlers.onData?.(message.data) }
+                    catch (e) { log('stream data failed', e) }
+                }
+                else if (message.type === 'status') {
+                    try { handlers.onStatus?.(message.state) }
+                    catch {}
+                }
+            }
+            port.start()
+            port.postMessage({ type: 'subscribe', url })
+        }
+        catch (e) {
+            log('shared stream unavailable', e)
+            return null
+        }
+        return {
+            close() {
+                try { port?.postMessage({ type: 'close' }) } catch {}
+                try { port?.close() } catch {}
+                port = null
+            },
+        }
+    }
+
+    // Same-browser tabs only: used for "visual only" messages. The real copy,
+    // paste or move stays on its original point-to-point path.
+    function createVisualBus(name) {
+        let bc = null
+        try { bc = new BroadcastChannel(name) }
+        catch { return null }
+        return {
+            on(fn) {
+                bc.onmessage = event => {
+                    const message = event.data
+                    if (!message || message.tab === SESSION_ID) return
+                    try { fn(message) }
+                    catch (e) { log('visual message failed', e) }
+                }
+            },
+            post(message) {
+                try { bc.postMessage(Object.assign({ tab: SESSION_ID }, message)) }
+                catch {}
+            },
+            close() {
+                try { bc.close() } catch {}
+                bc = null
+            },
+        }
+    }
+
+    function onVisualActivity(message) {
+        if (!session) return
+        if (message.type === 'activity' && message.action === 'paste') {
+            if (SHOW_TOASTS)
+                notify(`Another page is pasting ${itemsLabel(message.count || 0)}…`, 'info')
+        }
+        else if (message.type === 'activity-end' && message.action === 'paste') {
+            if (SHOW_TOASTS) {
+                if (message.ok)
+                    notify(`Another page finished pasting ${itemsLabel(message.count || 0)}`, 'success')
+                else
+                    notify('Another page failed to paste', 'warning')
+            }
+            refreshSoon(400)
+        }
+    }
+
     function rest(name, params, options) {
         return HFS.apiCall(REST_PREFIX + name, params || {}, options)
     }
@@ -194,6 +291,10 @@
             connecting: false,
             skew: 0,
             es: null,
+            stream: null,
+            streamState: 'idle',
+            streamFallbackTimer: 0,
+            visual: null,
             pollTimer: 0,
             connectTimer: 0,
             presenceTimer: 0,
@@ -202,6 +303,8 @@
             presencePath: '',
             reloadTimer: 0,
         }
+        session.visual = createVisualBus('hfs-clipsync-ui:' + username)
+        if (session.visual) session.visual.on(onVisualActivity)
         connect()
     }
 
@@ -445,10 +548,59 @@
         }, 450)
     }
 
+    function onStreamOpen(s) {
+        if (session !== s) return
+        clearTimeout(refreshTimer)
+        refreshTimer = setTimeout(() => {
+            if (session !== s) return
+            refresh(true)
+            pingPresence(s)
+        }, 250 + Math.random() * 600)
+    }
+
     function openStream() {
         closeStream()
         const s = session
         if (!s?.channel) return
+        const url = apiBase() + 'get_notifications?channel=' + encodeURIComponent(s.channel)
+        const hub = createSseHub(url, {
+            onData: data => {
+                if (session !== s || !data) return
+                let payload
+                try { payload = JSON.parse(data) }
+                catch { return }
+                handleStreamPayload(payload)
+            },
+            onStatus: state => {
+                if (session !== s) return
+                s.streamState = state
+                if (state === 'open') {
+                    clearTimeout(s.streamFallbackTimer)
+                    onStreamOpen(s)
+                }
+            },
+        })
+        if (hub) {
+            s.stream = hub
+            clearTimeout(s.streamFallbackTimer)
+            // If the worker cannot load (old browser, blocked file), do not
+            // leave this tab without a stream: fall back to the legacy path.
+            // Only fall back while we have received no status at all; a
+            // "connecting"/"error" status means the worker itself is alive.
+            s.streamFallbackTimer = setTimeout(() => {
+                if (session !== s || s.streamState !== 'idle') return
+                log('shared stream timeout, falling back')
+                try { hub.close() } catch {}
+                s.stream = null
+                openLegacyStream(s)
+            }, 5000)
+            log('shared stream', s.channel)
+            return
+        }
+        openLegacyStream(s)
+    }
+
+    function openLegacyStream(s) {
         let es
         try {
             es = new EventSource(apiBase() + 'get_notifications?channel=' + encodeURIComponent(s.channel))
@@ -460,13 +612,8 @@
         s.es = es
         es.onopen = () => {
             log('stream open')
-            
-            clearTimeout(refreshTimer)
-            refreshTimer = setTimeout(() => {
-                if (session !== s) return
-                refresh(true)
-                pingPresence(s)
-            }, 250)
+            s.streamState = 'open'
+            onStreamOpen(s)
         }
         es.onmessage = ev => {
             if (!ev.data || session !== s) return
@@ -497,11 +644,19 @@
     }
 
     function closeStream() {
-        if (session?.es) {
-            try { session.es.close() }
+        const s = session
+        if (s) clearTimeout(s.streamFallbackTimer)
+        if (s?.stream) {
+            try { s.stream.close() }
             catch {}
-            session.es = null
+            s.stream = null
         }
+        if (s?.es) {
+            try { s.es.close() }
+            catch {}
+            s.es = null
+        }
+        if (s) s.streamState = 'idle'
     }
 
     function startPolling() {
@@ -540,6 +695,9 @@
 
     function teardown() {
         closeStream()
+        if (session?.visual) {
+            try { session.visual.close() } catch {}
+        }
         if (session) {
             clearInterval(session.pollTimer)
             clearInterval(session.presenceTimer)
@@ -825,6 +983,19 @@
             return
         }
 
+        // Visual-only broadcast to the other tabs of this account. The paste
+        // itself stays point-to-point: only this tab calls clipSync_paste.
+        const visual = s.visual
+        let visualDone = false
+        const finishVisual = ok => {
+            if (visualDone) return
+            visualDone = true
+            try { visual?.post({ type: 'activity-end', action: 'paste', ok, count: list.length }) }
+            catch {}
+        }
+        try { visual?.post({ type: 'activity', action: 'paste', count: list.length, to }) }
+        catch {}
+
         const version = s.version
         const opId = newOpId()
         let res
@@ -840,15 +1011,20 @@
         }
         catch (e) {
             log('paste request failed', e)
+            finishVisual(false)
             
             
             notify('Could not confirm the paste result (connection lost). The server may still be moving files; refresh later to check.', 'warning')
             refreshSoon(2000)
             return
         }
-        if (session !== s) return
+        if (session !== s) {
+            finishVisual(false)
+            return
+        }
 
         if (!res?.ok) {
+            finishVisual(false)
             if (res?.snapshot) onSnapshot(res.snapshot, { force: true })
             const reason = res?.reason
             if (reason === 'stale')
@@ -866,6 +1042,7 @@
             return
         }
 
+        finishVisual(true)
         if (res.snapshot) onSnapshot(res.snapshot, { force: true })
         reportMove(list, res.errors || [])
     }
@@ -922,7 +1099,7 @@
     
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
-            if (!session?.es || session.es.readyState !== 1) refresh(true)
+            if (session && session.streamState !== 'open' && (!session.es || session.es.readyState !== 1)) refresh(true)
             pingPresence(session)
         }
         else
