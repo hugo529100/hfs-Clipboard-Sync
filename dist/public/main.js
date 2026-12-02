@@ -24,7 +24,8 @@
     const CLIENT_ID = getClientId()
     const CLIENT_LABEL = describeBrowser()
     const ONLY_FOR = Array.isArray(conf.onlyFor) ? conf.onlyFor : conf.onlyFor ? [conf.onlyFor] : []
-    const POLL_MS = 20_000 
+    const PRESENCE_MS = 60_000
+    const FALLBACK_POLL_MS = 30_000 
     const SYNC_LIST = conf.syncList !== false
     const SHOW_TOASTS = conf.showToasts !== false
     const DEBUG = Boolean(conf.debug)
@@ -385,8 +386,9 @@
         clearInterval(s.presenceTimer)
         pingPresence(s)
         s.presenceTimer = setInterval(() => {
+            if (document.hidden) return
             if (session === s) pingPresence(s)
-        }, POLL_MS)
+        }, PRESENCE_MS)
     }
 
     function schedulePing() {
@@ -664,8 +666,11 @@
         if (!s) return
         clearInterval(s.pollTimer)
         s.pollTimer = setInterval(() => {
-            if (!document.hidden) refresh()
-        }, POLL_MS)
+            if (document.hidden) return
+            // The shared SSE stream carries state/refresh events. Polling is
+            // only a fallback while that stream is not open.
+            if (s.streamState !== 'open') refresh()
+        }, FALLBACK_POLL_MS)
     }
 
     function refresh(force) {

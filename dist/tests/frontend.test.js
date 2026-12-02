@@ -82,9 +82,12 @@ function load(options = {}) {
         DirEntry,
     }
 
+    const docListeners = {}
     const document = {
         hidden: false,
-        addEventListener() {},
+        addEventListener(type, cb) {
+            (docListeners[type] ||= []).push(cb)
+        },
         querySelector(selector) {
             return selector === '.file-show' && fileShow ? {} : null
         },
@@ -94,9 +97,13 @@ function load(options = {}) {
         constructor(url) {
             this.url = url
             this.closed = false
+            this.readyState = 1
             sources.push(this)
         }
-        close() { this.closed = true }
+        close() {
+            this.closed = true
+            this.readyState = 2
+        }
     }
 
     const sandbox = {
@@ -126,6 +133,9 @@ function load(options = {}) {
         DirEntry,
         reloads: () => reloads,
         setFileShow(value) { fileShow = Boolean(value) },
+        fireVisibility() {
+            for (const cb of docListeners.visibilitychange || []) cb()
+        },
         setResponder(fn) { responder = fn },
         async setUsername(username) {
             stateProxy.username = username
@@ -492,6 +502,27 @@ test('snapshots tagged with another account are ignored', async () => {
     })
     assert.equal(page.state.clip.length, 1)
     assert.equal(page.state.clip[0].uri, '/Mine/ok.txt')
+})
+
+test('switching back to the tab only pings while the stream is alive', async () => {
+    const page = load()
+    page.setResponder(async cmd => {
+        if (cmd === '_clipSync_state')
+            return { ok: true, channel: 'clipSync_YQ', serverNow: Date.now(), snapshot: snapshot(1, []) }
+        if (cmd === '_clipSync_ping')
+            return { ok: true, peers: 1, active: false }
+        return { ok: false }
+    })
+    await page.setUsername('alice')
+    const beforeStates = page.calls.filter(call => call.cmd === '_clipSync_state').length
+    const beforePings = page.calls.filter(call => call.cmd === '_clipSync_ping').length
+    page.fireVisibility()
+    await sleep(700)
+    assert.ok(page.calls.filter(call => call.cmd === '_clipSync_ping').length > beforePings,
+        'visibility still sends a presence heartbeat')
+    assert.equal(page.calls.filter(call => call.cmd === '_clipSync_state').length, beforeStates,
+        'no clipboard fetch is needed while the stream is connected')
+    assert.equal(page.reloads(), 0, 'visibility must not reload the list')
 })
 
 test('showToasts=false suppresses plugin toast messages', async () => {

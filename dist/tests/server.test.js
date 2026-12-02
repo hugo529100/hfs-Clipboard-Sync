@@ -62,6 +62,7 @@ function setup(options = {}) {
             return {
                 async get(key) { return db.get(key) },
                 put(key, value) { db.set(key, JSON.parse(JSON.stringify(value))) },
+                del(key) { db.delete(key) },
             }
         },
         getConfig(key) { return config[key] },
@@ -94,7 +95,7 @@ function cut(opId, items, extra = {}) {
         kind: 'cut',
         items,
         clientAt: Date.now(),
-        client: { id: 'clientA', label: 'Chrome · Windows' },
+        client: { id: 'clientA', label: 'Chrome 璺?Windows' },
     }, extra)
 }
 
@@ -394,6 +395,45 @@ test('state survives a plugin re-init (persistent account record)', async () => 
     assert.equal(state.snapshot.kind, 'cut')
     assert.equal(state.snapshot.items[0].uri, '/keep.txt')
     assert.ok(state.snapshot.version >= 1)
+    assert.equal('recent' in db.get('alice'), false, 'op ids are kept in memory only')
+})
+
+test('a completed operation leaves no persisted record', async () => {
+    const db = new Map()
+    const env = setup({ db })
+    const h = await init(env)
+    const alice = ctx('alice')
+
+    const published = await h.customRest.clipSync_publish(
+        cut('trace-1', [{ uri: '/src/a.txt', name: 'a.txt' }]),
+        alice,
+    )
+    assert.equal(db.has('alice'), true)
+
+    await h.customRest.clipSync_paste({
+        opId: 'trace-paste',
+        version: published.snapshot.version,
+        to: '/dst/',
+        client: { id: 'A', label: 'A' },
+    }, alice)
+    assert.equal(db.has('alice'), false, 'paste completion removes the account record')
+
+    const env2 = setup({ db })
+    const h2 = await init(env2)
+    const state = await h2.customRest.clipSync_state({}, alice)
+    assert.equal(state.snapshot.kind, null)
+    assert.equal(state.snapshot.items.length, 0)
+
+    const cutAgain = await h2.customRest.clipSync_publish(
+        cut('trace-2', [{ uri: '/src/b.txt', name: 'b.txt' }]),
+        alice,
+    )
+    await h2.customRest.clipSync_publish({
+        opId: 'trace-clear',
+        kind: 'clear',
+        baseVersion: cutAgain.snapshot.version,
+    }, alice)
+    assert.equal(db.has('alice'), false, 'cancel also removes the record')
 })
 
 test('notification channel is bound to the account', async () => {
@@ -762,3 +802,6 @@ test('syncList=false keeps clipboard sync but disables presence/refresh', async 
     assert.equal(pasted.ok, true)
     assert.equal(env.refreshEvents().length, 0)
 })
+
+
+

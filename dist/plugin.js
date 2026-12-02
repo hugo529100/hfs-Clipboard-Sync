@@ -1,6 +1,6 @@
 'use strict'
 
-exports.version = 2.7
+exports.version = 2.9
 exports.description = "Cross-device cut/copy clipboard sync for HFS 3. Accounts are isolated and guests rejected. Server-side paste claiming prevents duplicates, and affected pages update lists in place. Copy sync needs copy-files; large cross-disk pastes use SafeMove/FastMove when available."
 exports.apiRequired = 12.0
 exports.repo = "hugo529100/hfs-Clipboard-Sync"
